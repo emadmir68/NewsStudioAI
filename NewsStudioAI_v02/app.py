@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, BackgroundTasks
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from animation_dubbing import ollama_status, moss_tts_status, ensure_moss_tts_service, analyze_animation, generate_voice_tracks, render_dubbed_video, _sanitize_script
 from pydantic import BaseModel
 from hardware_profile import recommended_profile
@@ -69,6 +70,7 @@ def issue_session(resp, username, request):
     token=secrets.token_urlsafe(36); th=hashlib.sha256(token.encode()).hexdigest()
     expiry=(datetime.now()+timedelta(days=7)).isoformat(timespec="seconds")
     with db() as c:
+        c.execute("DELETE FROM sessions WHERE expires_at<?",(datetime.now().isoformat(timespec="seconds"),))
         c.execute("INSERT OR REPLACE INTO sessions VALUES(?,?,?)",(th,username,expiry)); c.commit()
     resp.set_cookie(COOKIE,token,max_age=604800,httponly=True,samesite="strict",secure=request.url.scheme=="https",path="/")
 
@@ -82,7 +84,7 @@ async def security_middleware(request: Request, call_next):
         origin=request.headers.get("origin"); host=request.headers.get("host","")
         if origin and urlparse(origin).netloc and urlparse(origin).netloc!=host:
             return JSONResponse({"detail":"درخواست بین‌دامنه‌ای مجاز نیست"},status_code=403)
-    user=user_for_token(request.cookies.get(COOKIE))
+    user=await run_in_threadpool(user_for_token,request.cookies.get(COOKIE))
     if not user: return JSONResponse({"detail":"ابتدا وارد حساب کاربری شوید"},status_code=401)
     request.state.user=user
     return await call_next(request)
@@ -129,9 +131,19 @@ def load_project(pid):
     except HTTPException: raise
     except Exception: raise HTTPException(500,"فایل پروژه قابل خواندن نیست")
 
+_LOCKS_GUARD=threading.Lock()
+_PROJECT_LOCKS:dict[str,threading.RLock]={}
+def plock(pid):
+    """Reentrant per-project lock: serializes read-modify-write cycles on project.json."""
+    with _LOCKS_GUARD:
+        l=_PROJECT_LOCKS.get(pid)
+        if l is None: l=threading.RLock(); _PROJECT_LOCKS[pid]=l
+        return l
+
 def save_project(data):
-    p=pdir(data["id"])/"project.json"; t=p.with_suffix(".tmp")
-    t.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding="utf-8"); t.replace(p)
+    with plock(data["id"]):
+        p=pdir(data["id"])/"project.json"; t=p.with_name(f"project.{uuid.uuid4().hex}.tmp")
+        t.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding="utf-8"); t.replace(p)
 
 def media_tool(name: str):
     """Find a bundled FFmpeg tool first, then fall back to the system PATH."""
@@ -265,45 +277,48 @@ def get_project(pid:str): return load_project(pid)
 
 @app.put("/api/projects/{pid}")
 def update_project(pid:str,data:ProjectUpdate,request:Request):
-    role(request,("admin","editor")); d=load_project(pid)
-    for k,v in data.model_dump(exclude_unset=True).items():
-        if v is None: continue
-        if k=="title": d[k]=str(v)[:120]
-        elif k=="headline": d[k]=str(v)[:300]
-        elif k=="profile" and v in ("vertical","horizontal","square"): d[k]=v
-        elif k=="clips":
-            arr=[]
-            for x in v[:500]:
-                try:
-                    a,b=max(0,float(x.get("start",0))),max(0,float(x.get("end",0)))
-                    if b>a: arr.append({"id":str(x.get("id") or uuid.uuid4().hex[:8]),"start":round(a,3),"end":round(b,3)})
+    role(request,("admin","editor"))
+    with plock(pid):
+        d=load_project(pid)
+        for k,v in data.model_dump(exclude_unset=True).items():
+            if v is None: continue
+            if k=="title": d[k]=str(v)[:120]
+            elif k=="headline": d[k]=str(v)[:300]
+            elif k=="profile" and v in ("vertical","horizontal","square"): d[k]=v
+            elif k=="clips":
+                arr=[]
+                for x in v[:500]:
+                    try:
+                        a,b=max(0,float(x.get("start",0))),max(0,float(x.get("end",0)))
+                        if b>a: arr.append({"id":str(x.get("id") or uuid.uuid4().hex[:8]),"start":round(a,3),"end":round(b,3)})
+                    except Exception: pass
+                d[k]=sorted(arr,key=lambda x:x["start"])
+            elif k=="subtitles":
+                arr=[]
+                for x in v[:5000]:
+                    try:
+                        a,b=max(0,float(x.get("start",0))),max(0,float(x.get("end",0))); txt=str(x.get("text","")).strip()[:1000]
+                        if b>a and txt: arr.append({"id":str(x.get("id") or uuid.uuid4().hex[:8]),"start":round(a,3),"end":round(b,3),"text":txt})
+                    except Exception: pass
+                d[k]=sorted(arr,key=lambda x:x["start"])
+            elif k=="graphics" and isinstance(v,dict):
+                g=d["graphics"]
+                allowed={"mode","template","brand_name","headline","lower_name","lower_role","ticker","breaking","show_logo","primary","accent"}
+                for a,b in v.items():
+                    if a in allowed: g[a]=bool(b) if a in ("breaking","show_logo") else str(b)[:500]
+            elif k=="audio_settings" and isinstance(v,dict):
+                a=d["audio_settings"]; a["denoise"]=bool(v.get("denoise",a["denoise"])); a["music_duck"]=bool(v.get("music_duck",a["music_duck"]))
+                try: a["music_volume"]=min(1,max(0,float(v.get("music_volume",a["music_volume"]))))
                 except Exception: pass
-            d[k]=sorted(arr,key=lambda x:x["start"])
-        elif k=="subtitles":
-            arr=[]
-            for x in v[:5000]:
-                try:
-                    a,b=max(0,float(x.get("start",0))),max(0,float(x.get("end",0))); txt=str(x.get("text","")).strip()[:1000]
-                    if b>a and txt: arr.append({"id":str(x.get("id") or uuid.uuid4().hex[:8]),"start":round(a,3),"end":round(b,3),"text":txt})
-                except Exception: pass
-            d[k]=sorted(arr,key=lambda x:x["start"])
-        elif k=="graphics" and isinstance(v,dict):
-            g=d["graphics"]
-            allowed={"mode","template","brand_name","headline","lower_name","lower_role","ticker","breaking","show_logo","primary","accent"}
-            for a,b in v.items():
-                if a in allowed: g[a]=bool(b) if a in ("breaking","show_logo") else str(b)[:500]
-        elif k=="audio_settings" and isinstance(v,dict):
-            a=d["audio_settings"]; a["denoise"]=bool(v.get("denoise",a["denoise"])); a["music_duck"]=bool(v.get("music_duck",a["music_duck"]))
-            try: a["music_volume"]=min(1,max(0,float(v.get("music_volume",a["music_volume"]))))
-            except Exception: pass
-    d["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(d); return d
+        d["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(d)
+    return d
 
-async def save_upload(file:UploadFile,dest:Path,limit=MAX_UPLOAD):
+def save_upload(file:UploadFile,dest:Path,limit=MAX_UPLOAD):
     total=0
     try:
         with dest.open("wb") as out:
             while True:
-                chunk=await file.read(1024*1024)
+                chunk=file.file.read(1024*1024)
                 if not chunk: break
                 total+=len(chunk)
                 if total>limit: raise HTTPException(413,"حجم فایل بیش از حد مجاز است")
@@ -312,34 +327,53 @@ async def save_upload(file:UploadFile,dest:Path,limit=MAX_UPLOAD):
     return total
 
 @app.post("/api/projects/{pid}/upload")
-async def upload_video(pid:str,request:Request,file:UploadFile=File(...)):
+def upload_video(pid:str,request:Request,file:UploadFile=File(...)):
     role(request,("admin","editor"))
     if Path(file.filename or "").suffix.lower() not in (".mp4",".mov",".m4v",".mkv",".webm",".avi"): raise HTTPException(400,"فرمت ویدئو پشتیبانی نمی‌شود")
     folder=pdir(pid)/"originals"; name=uuid.uuid4().hex[:8]+"_"+safe_name(file.filename); dest=folder/name
-    size=await save_upload(file,dest); info=probe(dest); d=load_project(pid)
-    d["source"]={"filename":name,"original_name":safe_name(file.filename),"size":size,**info}
-    if info["duration"]>0: d["clips"]=[{"id":uuid.uuid4().hex[:8],"start":0.0,"end":round(info["duration"],3)}]
-    d["subtitles"]=[]; d["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(d); return d
+    size=save_upload(file,dest); info=probe(dest)
+    if ffprobe() and (info["duration"]<=0 or not info.get("width")):
+        dest.unlink(missing_ok=True); raise HTTPException(400,"فایل ویدئو قابل خواندن نیست؛ کدک یا محتوای فایل پشتیبانی نمی‌شود")
+    with plock(pid):
+        d=load_project(pid)
+        d["source"]={"filename":name,"original_name":safe_name(file.filename),"size":size,**info}
+        d["clips"]=[{"id":uuid.uuid4().hex[:8],"start":0.0,"end":round(info["duration"],3)}]
+        d["subtitles"]=[]; d["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(d)
+    return d
 
 @app.post("/api/projects/{pid}/music")
-async def upload_music(pid:str,request:Request,file:UploadFile=File(...)):
+def upload_music(pid:str,request:Request,file:UploadFile=File(...)):
     role(request,("admin","editor"))
     if Path(file.filename or "").suffix.lower() not in (".mp3",".wav",".m4a",".aac",".flac",".ogg"): raise HTTPException(400,"فرمت صدا پشتیبانی نمی‌شود")
-    folder=pdir(pid)/"assets"; name="music_"+uuid.uuid4().hex[:8]+"_"+safe_name(file.filename)
-    size=await save_upload(file,folder/name,1024*1024*1024); d=load_project(pid)
-    d["music"]={"filename":name,"original_name":safe_name(file.filename),"size":size}; save_project(d); return d
+    folder=pdir(pid)/"assets"; name="music_"+uuid.uuid4().hex[:8]+"_"+safe_name(file.filename); dest=folder/name
+    size=save_upload(file,dest,1024*1024*1024)
+    if ffprobe():
+        try:
+            p=subprocess.run([ffprobe(),"-v","error","-select_streams","a","-show_entries","stream=codec_type","-of","csv=p=0",str(dest)],capture_output=True,text=True,timeout=30)
+            if p.returncode or "audio" not in (p.stdout or "").lower():
+                dest.unlink(missing_ok=True); raise HTTPException(400,"فایل صوتی معتبر نیست")
+        except HTTPException: raise
+        except Exception:
+            dest.unlink(missing_ok=True); raise HTTPException(400,"بررسی فایل موسیقی ناموفق بود")
+    with plock(pid):
+        d=load_project(pid)
+        d["music"]={"filename":name,"original_name":safe_name(file.filename),"size":size}
+        d["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(d)
+    return d
 
 @app.post("/api/projects/{pid}/logo")
-async def upload_logo(pid:str,request:Request,file:UploadFile=File(...)):
+def upload_logo(pid:str,request:Request,file:UploadFile=File(...)):
     role(request,("admin","editor"))
     if Path(file.filename or "").suffix.lower() not in (".png",".jpg",".jpeg",".webp"): raise HTTPException(400,"فرمت لوگو نامعتبر است")
     folder=pdir(pid)/"assets"; name="logo_"+uuid.uuid4().hex[:8]+Path(file.filename).suffix.lower(); dest=folder/name
-    await save_upload(file,dest,20*1024*1024)
+    save_upload(file,dest,20*1024*1024)
     try:
         from PIL import Image
         with Image.open(dest) as im: im.verify()
     except Exception: dest.unlink(missing_ok=True); raise HTTPException(400,"فایل تصویر معتبر نیست")
-    d=load_project(pid); d["graphics"]["logo_file"]=name; save_project(d); return d
+    with plock(pid):
+        d=load_project(pid); d["graphics"]["logo_file"]=name; d["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(d)
+    return d
 
 @app.get("/media/{pid}/{filename}")
 def media(pid:str,filename:str): return FileResponse(media_file(pid,filename))
@@ -352,9 +386,25 @@ def get_job(jid):
     with JOBS_LOCK:
         if jid not in JOBS: raise HTTPException(404,"کار پیدا نشد")
         return dict(JOBS[jid])
+MAX_JOBS=200
+def prune_jobs_locked():
+    """Keep the in-memory job registry bounded for long-running sessions."""
+    if len(JOBS)<=MAX_JOBS: return
+    finished=[k for k,v in JOBS.items() if v.get("status") in ("completed","failed")]
+    for k in finished[:len(JOBS)-MAX_JOBS]: JOBS.pop(k,None)
+    while len(JOBS)>MAX_JOBS: JOBS.pop(next(iter(JOBS)),None)
+def heavy_job_running(pid):
+    """True when a long CPU-bound job is already queued/running for this project."""
+    with JOBS_LOCK:
+        return any(v.get("project_id")==pid and v.get("status") in ("queued","running") and
+                   v.get("kind") in ("transcription","silence","render","animation_analysis","animation_tts","animation_dub_render")
+                   for v in JOBS.values())
+
 def new_job(kind,pid):
     jid=uuid.uuid4().hex[:12]
-    with JOBS_LOCK: JOBS[jid]={"id":jid,"kind":kind,"project_id":pid,"status":"queued","progress":0,"message":"در صف پردازش"}
+    with JOBS_LOCK:
+        JOBS[jid]={"id":jid,"kind":kind,"project_id":pid,"status":"queued","progress":0,"message":"در صف پردازش"}
+        prune_jobs_locked()
     return jid
 
 def clips_for(d):
@@ -385,8 +435,10 @@ def transcribe_worker(jid,pid,model_name):
         set_job(jid,progress=25,message="تشخیص گفتار فارسی در حال انجام است")
         segs,info=model.transcribe(str(src),language="fa",task="transcribe",beam_size=1,best_of=1,vad_filter=True,condition_on_previous_text=False)
         raw=[{"start":float(s.start),"end":float(s.end),"text":s.text.strip()} for s in segs]
-        d["subtitles"]=remap_subs(raw,clips_for(d)); d["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(d)
-        set_job(jid,status="completed",progress=100,message="تشخیص گفتار تمام شد",result={"segments":len(d["subtitles"]),"language":getattr(info,"language","fa")})
+        with plock(pid):
+            fresh=load_project(pid)
+            fresh["subtitles"]=remap_subs(raw,clips_for(fresh)); fresh["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(fresh)
+        set_job(jid,status="completed",progress=100,message="تشخیص گفتار تمام شد",result={"segments":len(fresh["subtitles"]),"language":getattr(info,"language","fa")})
     except Exception as e: set_job(jid,status="failed",progress=100,message=str(e))
 
 @app.post("/api/projects/{pid}/transcribe")
@@ -396,12 +448,14 @@ def transcribe(pid:str,request:Request,background:BackgroundTasks,model:str|None
     if model not in ("tiny","base","small"): raise HTTPException(400,"مدل معتبر نیست")
     d=load_project(pid)
     if not d.get("source"): raise HTTPException(400,"ابتدا ویدئو وارد کنید")
+    if heavy_job_running(pid): raise HTTPException(409,"یک پردازش سنگین دیگر برای این پروژه در جریان است؛ لطفاً تا پایان آن صبر کنید")
     jid=new_job("transcription",pid); background.add_task(transcribe_worker,jid,pid,model); return {"job_id":jid}
 
 @app.post("/api/projects/{pid}/detect-silence")
 def detect_silence(pid:str,request:Request,background:BackgroundTasks,noise_db:int=-32,min_duration:float=0.6):
     role(request,("admin","editor")); d=load_project(pid)
     if not d.get("source") or not d["source"].get("has_audio"): raise HTTPException(400,"ویدئو باید صدای اصلی داشته باشد")
+    if heavy_job_running(pid): raise HTTPException(409,"یک پردازش سنگین دیگر برای این پروژه در جریان است؛ لطفاً تا پایان آن صبر کنید")
     jid=new_job("silence",pid); background.add_task(silence_worker,jid,pid,noise_db,min_duration); return {"job_id":jid}
 
 def silence_worker(jid,pid,noise_db,min_duration):
@@ -415,29 +469,34 @@ def silence_worker(jid,pid,noise_db,min_duration):
             raise RuntimeError("خطا در تحلیل سکوت با FFmpeg: "+(r.stderr or r.stdout or "نامشخص")[-1800:])
         log=r.stderr or ""
         starts=re.findall(r"silence_start:\s*([0-9.]+)",log); ends=re.findall(r"silence_end:\s*([0-9.]+)",log)
-        duration=float(d.get("source",{}).get("duration") or 0); silences=[]
-        for i,s in enumerate(starts):
-            a=float(s); b=float(ends[i]) if i<len(ends) else duration
-            if b>a: silences.append({"start":round(a,3),"end":round(min(b,duration or b),3)})
-        d["silence_suggestions"]=silences; save_project(d)
+        with plock(pid):
+            fresh=load_project(pid)
+            duration=float(fresh.get("source",{}).get("duration") or 0); silences=[]
+            for i,s in enumerate(starts):
+                a=float(s); b=float(ends[i]) if i<len(ends) else duration
+                if b>a: silences.append({"start":round(a,3),"end":round(min(b,duration or b),3)})
+            fresh["silence_suggestions"]=silences; fresh["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(fresh)
         set_job(jid,status="completed",progress=100,message=f"{len(silences)} بازه سکوت پیدا شد",result={"silences":silences})
     except Exception as e: set_job(jid,status="failed",progress=100,message=str(e))
 
 @app.post("/api/projects/{pid}/apply-silence-cuts")
 def apply_silence(pid:str,request:Request):
-    role(request,("admin","editor")); d=load_project(pid)
-    duration=float(d.get("source",{}).get("duration") or 0); sil=sorted(d.get("silence_suggestions",[]),key=lambda x:x["start"])
-    if not sil or duration<=0: raise HTTPException(400,"پیشنهاد سکوتی برای اعمال وجود ندارد")
-    keep=[]; cursor=0.0
-    for s in sil:
-        a=max(0,float(s["start"])); b=min(duration,float(s["end"]))
-        if a>cursor+0.08: keep.append({"start":cursor,"end":a})
-        cursor=max(cursor,b)
-    if duration>cursor+0.08: keep.append({"start":cursor,"end":duration})
-    if not keep: raise HTTPException(400,"تمام ویدئو سکوت تشخیص داده شد؛ برش انجام نشد")
-    d["subtitles"]=remap_subs(d.get("subtitles",[]),keep)
-    d["clips"]=[{"id":uuid.uuid4().hex[:8],**x} for x in keep]
-    d["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(d); return d
+    role(request,("admin","editor"))
+    with plock(pid):
+        d=load_project(pid)
+        duration=float(d.get("source",{}).get("duration") or 0); sil=sorted(d.get("silence_suggestions",[]),key=lambda x:x["start"])
+        if not sil or duration<=0: raise HTTPException(400,"پیشنهاد سکوتی برای اعمال وجود ندارد")
+        keep=[]; cursor=0.0
+        for s in sil:
+            a=max(0,float(s["start"])); b=min(duration,float(s["end"]))
+            if a>cursor+0.08: keep.append({"start":cursor,"end":a})
+            cursor=max(cursor,b)
+        if duration>cursor+0.08: keep.append({"start":cursor,"end":duration})
+        if not keep: raise HTTPException(400,"تمام ویدئو سکوت تشخیص داده شد؛ برش انجام نشد")
+        d["subtitles"]=remap_subs(d.get("subtitles",[]),keep)
+        d["clips"]=[{"id":uuid.uuid4().hex[:8],**x} for x in keep]
+        d["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(d)
+    return d
 
 def srt_ts(sec):
     ms=max(0,int(round(float(sec)*1000)))
@@ -532,6 +591,7 @@ def render(pid:str,request:Request,background:BackgroundTasks,profile:str="verti
     role(request,("admin","editor"))
     if profile not in ("vertical","horizontal","square"): raise HTTPException(400,"قالب خروجی معتبر نیست")
     if not load_project(pid).get("source"): raise HTTPException(400,"ابتدا ویدئو وارد کنید")
+    if heavy_job_running(pid): raise HTTPException(409,"یک پردازش سنگین دیگر برای این پروژه در جریان است؛ لطفاً تا پایان آن صبر کنید")
     jid=new_job("render",pid); background.add_task(render_worker,jid,pid,profile); return {"job_id":jid}
 
 def render_worker(jid,pid,profile):
@@ -561,7 +621,7 @@ def render_worker(jid,pid,profile):
         else: graph.append("".join(vids)+f"concat=n={len(clips)}:v=1:a=0[vcat]")
         vlabel="vcat"; subs=d.get("subtitles",[])
         if subs:
-            srt=pdir(pid)/"renders"/"captions.srt"; write_srt(srt,subs); sp=srt.resolve().as_posix().replace(":",r"\:")
+            srt=pdir(pid)/"renders"/"captions.srt"; write_srt(srt,subs); sp=srt.resolve().as_posix().replace(":",r"\:").replace("'","'\\''")
             mv=160 if ticker or overlay else 55
             graph.append(f"[{vlabel}]subtitles=filename='{sp}':force_style='FontName=Tahoma,FontSize=24,Outline=2,Shadow=1,Alignment=2,MarginV={mv}'[vsub]"); vlabel="vsub"
         if overlay_i is not None: graph.append(f"[{vlabel}][{overlay_i}:v]overlay=0:0:shortest=1:format=auto[vgraphic]"); vlabel="vgraphic"
@@ -578,12 +638,12 @@ def render_worker(jid,pid,profile):
             graph.append(f"[{music_i}:a:0]atrim=duration={total:.3f},asetpts=PTS-STARTPTS,volume={vol:.3f}[musicbase]")
             if has_audio and aset.get("music_duck",True):
                 graph.append(f"[musicbase][{voice}]sidechaincompress=threshold=0.025:ratio=8:attack=20:release=350[ducked]")
-                graph.append(f"[{voice}][ducked]amix=inputs=2:duration=first:dropout_transition=2[aout]")
-            elif has_audio: graph.append(f"[{voice}][musicbase]amix=inputs=2:duration=first:dropout_transition=2[aout]")
+                graph.append(f"[{voice}][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]")
+            elif has_audio: graph.append(f"[{voice}][musicbase]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]")
             else: graph.append("[musicbase]anull[aout]")
             audio_label="aout"
         elif has_audio: graph.append(f"[{voice}]anull[aout]"); audio_label="aout"
-        outdir=pdir(pid)/"renders"; outname=f"NewsStudio_{profile}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"; out=outdir/outname
+        outdir=pdir(pid)/"renders"; outname=f"NewsStudio_{profile}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}.mp4"; out=outdir/outname
         cmd=[ffmpeg(),"-y","-hide_banner",*inputs,"-filter_complex_threads","1","-filter_complex",";".join(graph),"-map",f"[{vlabel}]"]
         if audio_label: cmd += ["-map",f"[{audio_label}]","-c:a","aac","-b:a","192k","-ar","48000"]
         else: cmd += ["-an"]
@@ -618,6 +678,7 @@ def start_animation_analysis(pid:str,request:Request,background:BackgroundTasks)
         raise HTTPException(424,"برای تحلیل تصویری رایگان، ابتدا Ollama را نصب و اجرا کنید.")
     if not status.get("model_ready"):
         raise HTTPException(424,f"مدل {status.get('model')} نصب نیست. اسکریپت نصب موتورهای هوشمند را اجرا کنید.")
+    if heavy_job_running(pid): raise HTTPException(409,"یک پردازش سنگین دیگر برای این پروژه در جریان است؛ لطفاً تا پایان آن صبر کنید")
     jid=new_job("animation_analysis",pid)
     background.add_task(animation_analysis_worker,jid,pid)
     return {"job_id":jid}
@@ -630,9 +691,11 @@ def animation_analysis_worker(jid,pid):
         def progress(value,message): set_job(jid,progress=value,message=message,status="running")
         set_job(jid,status="running",progress=3,message="شروع تحلیل انیمیشن")
         result=analyze_animation(src,frames_dir,float(d["source"].get("duration") or 0),ffmpeg(),progress)
-        d["animation_dubbing"]=result
-        d["updated_at"]=datetime.now().isoformat(timespec="seconds")
-        save_project(d)
+        with plock(pid):
+            fresh=load_project(pid)
+            fresh["animation_dubbing"]=result
+            fresh["updated_at"]=datetime.now().isoformat(timespec="seconds")
+            save_project(fresh)
         set_job(jid,status="completed",progress=100,message="تحلیل و فیلمنامه فارسی آماده شد",result={
             "characters":len(result.get("characters",[])),
             "scenes":len(result.get("scenes",[])),
@@ -644,56 +707,58 @@ def animation_analysis_worker(jid,pid):
 @app.put("/api/projects/{pid}/animation-dubbing/script")
 def update_animation_script(pid:str,data:dict,request:Request):
     role(request,("admin","editor"))
-    d=load_project(pid)
-    if not d.get("source"):
-        raise HTTPException(400,"ابتدا انیمیشن را وارد کنید.")
-    old=d.get("animation_dubbing") or {}
-    script=_sanitize_script(data,float(d["source"].get("duration") or 0))
-    old_chars={str(x.get("id")):x for x in old.get("characters",[])}
-    for character in script.get("characters",[]):
-        previous=old_chars.get(character["id"],{})
-        character["voice_reference"]=previous.get("voice_reference","")
-    script["analysis_model"]=old.get("analysis_model",script.get("analysis_model",""))
-    script["frame_count"]=old.get("frame_count",script.get("frame_count",0))
-    script["created_at"]=old.get("created_at",script.get("created_at",""))
-    script["source_transcript"]=old.get("source_transcript",[])
-    script["source_language"]=old.get("source_language","")
-    script["transcription_note"]=old.get("transcription_note","")
-    d["animation_dubbing"]=script
-    d["updated_at"]=datetime.now().isoformat(timespec="seconds")
-    save_project(d)
+    with plock(pid):
+        d=load_project(pid)
+        if not d.get("source"):
+            raise HTTPException(400,"ابتدا انیمیشن را وارد کنید.")
+        old=d.get("animation_dubbing") or {}
+        script=_sanitize_script(data,float(d["source"].get("duration") or 0))
+        old_chars={str(x.get("id")):x for x in old.get("characters",[])}
+        for character in script.get("characters",[]):
+            previous=old_chars.get(character["id"],{})
+            character["voice_reference"]=previous.get("voice_reference","")
+        script["analysis_model"]=old.get("analysis_model",script.get("analysis_model",""))
+        script["frame_count"]=old.get("frame_count",script.get("frame_count",0))
+        script["created_at"]=old.get("created_at",script.get("created_at",""))
+        script["source_transcript"]=old.get("source_transcript",[])
+        script["source_language"]=old.get("source_language","")
+        script["transcription_note"]=old.get("transcription_note","")
+        d["animation_dubbing"]=script
+        d["updated_at"]=datetime.now().isoformat(timespec="seconds")
+        save_project(d)
     return script
 
 @app.post("/api/projects/{pid}/animation-dubbing/voice/{character_id}")
-async def upload_animation_voice(pid:str,character_id:str,request:Request,file:UploadFile=File(...)):
+def upload_animation_voice(pid:str,character_id:str,request:Request,file:UploadFile=File(...)):
     role(request,("admin","editor"))
-    d=load_project(pid)
-    script=d.get("animation_dubbing") or {}
-    characters=script.get("characters",[])
-    character=next((x for x in characters if str(x.get("id"))==character_id),None)
-    if not character:
-        raise HTTPException(404,"شخصیت موردنظر پیدا نشد.")
-    suffix=Path(file.filename or "").suffix.lower()
-    if suffix not in (".wav",".mp3",".m4a",".flac",".ogg"):
-        raise HTTPException(400,"نمونه صدا باید WAV، MP3، M4A، FLAC یا OGG باشد.")
-    folder=asset_dir(pid)
-    name=f"voice_{re.sub(r'[^a-zA-Z0-9_-]','_',character_id)[:24]}_{uuid.uuid4().hex[:8]}{suffix}"
-    dest=folder/name
-    await save_upload(file,dest,30*1024*1024)
-    if ffprobe():
-        try:
-            p=subprocess.run([ffprobe(),"-v","error","-select_streams","a","-show_entries","stream=codec_type","-of","csv=p=0",str(dest)],capture_output=True,text=True,timeout=30)
-            if p.returncode or "audio" not in (p.stdout or "").lower():
+    with plock(pid):
+        d=load_project(pid)
+        script=d.get("animation_dubbing") or {}
+        characters=script.get("characters",[])
+        character=next((x for x in characters if str(x.get("id"))==character_id),None)
+        if not character:
+            raise HTTPException(404,"شخصیت موردنظر پیدا نشد.")
+        suffix=Path(file.filename or "").suffix.lower()
+        if suffix not in (".wav",".mp3",".m4a",".flac",".ogg"):
+            raise HTTPException(400,"نمونه صدا باید WAV، MP3، M4A، FLAC یا OGG باشد.")
+        folder=asset_dir(pid)
+        name=f"voice_{re.sub(r'[^a-zA-Z0-9_-]','_',character_id)[:24]}_{uuid.uuid4().hex[:8]}{suffix}"
+        dest=folder/name
+        save_upload(file,dest,30*1024*1024)
+        if ffprobe():
+            try:
+                p=subprocess.run([ffprobe(),"-v","error","-select_streams","a","-show_entries","stream=codec_type","-of","csv=p=0",str(dest)],capture_output=True,text=True,timeout=30)
+                if p.returncode or "audio" not in (p.stdout or "").lower():
+                    dest.unlink(missing_ok=True)
+                    raise HTTPException(400,"فایل بارگذاری‌شده صدای معتبر ندارد.")
+            except HTTPException: raise
+            except Exception:
                 dest.unlink(missing_ok=True)
-                raise HTTPException(400,"فایل بارگذاری‌شده صدای معتبر ندارد.")
-        except HTTPException: raise
-        except Exception:
-            dest.unlink(missing_ok=True)
-            raise HTTPException(400,"بررسی فایل نمونه صدا ناموفق بود.")
-    character["voice_reference"]=name
-    d["animation_dubbing"]=script
-    d["updated_at"]=datetime.now().isoformat(timespec="seconds")
-    save_project(d)
+                raise HTTPException(400,"بررسی فایل نمونه صدا ناموفق بود.")
+        character["voice_reference"]=name
+        d["animation_dubbing"]=script
+        d["updated_at"]=datetime.now().isoformat(timespec="seconds")
+        save_project(d)
     return {"ok":True,"character_id":character_id,"voice_reference":name}
 
 @app.post("/api/projects/{pid}/animation-dubbing/generate-audio")
@@ -707,6 +772,7 @@ def start_animation_audio(pid:str,request:Request,background:BackgroundTasks):
     missing=[x.get("name") or x.get("id") for x in script.get("characters",[]) if str(x.get("id")) in used_ids and not x.get("voice_reference")]
     if missing:
         raise HTTPException(400,"برای این شخصیت‌ها نمونه صدای مرجع بارگذاری نشده است: "+ "، ".join(missing))
+    if heavy_job_running(pid): raise HTTPException(409,"یک پردازش سنگین دیگر برای این پروژه در جریان است؛ لطفاً تا پایان آن صبر کنید")
     jid=new_job("animation_tts",pid)
     background.add_task(animation_audio_worker,jid,pid)
     return {"job_id":jid}
@@ -719,9 +785,11 @@ def animation_audio_worker(jid,pid):
         set_job(jid,status="running",progress=2,message="راه‌اندازی موتور صدای فارسی")
         ensure_moss_tts_service(progress)
         script=generate_voice_tracks(pdir(pid),script,progress)
-        d["animation_dubbing"]=script
-        d["updated_at"]=datetime.now().isoformat(timespec="seconds")
-        save_project(d)
+        with plock(pid):
+            fresh=load_project(pid)
+            fresh["animation_dubbing"]=script
+            fresh["updated_at"]=datetime.now().isoformat(timespec="seconds")
+            save_project(fresh)
         set_job(jid,status="completed",progress=100,message="صداهای فارسی شخصیت‌ها ساخته شد",result={"dialogues":len(script.get("dialogues",[]))})
     except Exception as e:
         set_job(jid,status="failed",progress=100,message=str(e))
@@ -734,6 +802,7 @@ def start_animation_dub_render(pid:str,request:Request,background:BackgroundTask
         raise HTTPException(400,"فایل اصلی پیدا نشد.")
     if not (d.get("animation_dubbing") or {}).get("dialogues"):
         raise HTTPException(400,"فیلمنامه دوبله وجود ندارد.")
+    if heavy_job_running(pid): raise HTTPException(409,"یک پردازش سنگین دیگر برای این پروژه در جریان است؛ لطفاً تا پایان آن صبر کنید")
     jid=new_job("animation_dub_render",pid)
     background.add_task(animation_dub_render_worker,jid,pid,keep_original_audio)
     return {"job_id":jid}
@@ -744,7 +813,7 @@ def animation_dub_render_worker(jid,pid,keep_original_audio):
         source=media_file(pid,d["source"]["filename"])
         duration=float(d["source"].get("duration") or 0)
         outdir=pdir(pid)/"renders"
-        filename=f"NewsStudioAI_Dubbed_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
+        filename=f"NewsStudioAI_Dubbed_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}.mp4"
         output_path=outdir/filename
         set_job(jid,status="running",progress=10,message="ترکیب دیالوگ‌ها و صدای اصلی")
         result=render_dubbed_video(pdir(pid),source,d["animation_dubbing"],output_path,ffmpeg(),ffprobe(),duration,keep_original_audio)
