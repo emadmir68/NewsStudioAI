@@ -1,6 +1,6 @@
 
 from __future__ import annotations
-import hashlib, json, os, re, secrets, shutil, sqlite3, subprocess, threading, uuid
+import hashlib, json, os, re, secrets, shutil, sqlite3, subprocess, threading, time, uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -27,12 +27,54 @@ AUTH_DB = WORKSPACE / "auth.sqlite3"
 STATIC_DIR = RESOURCE_DIR / "static"
 PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 WORKSPACE.mkdir(parents=True, exist_ok=True)
-app = FastAPI(title="News Studio AI", version="0.3.1", docs_url=None, redoc_url=None)
+app = FastAPI(title="News Studio AI", version="0.3.2", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
+JOB_TTL_SECONDS = 2 * 60 * 60
+JOB_MAX_COUNT = 300
 COOKIE = "newsstudio_session"
 MAX_UPLOAD = 4 * 1024 * 1024 * 1024
+
+# Failed-login tracking for lightweight brute-force protection (per username + client IP).
+LOGIN_WINDOW_SECONDS = 10 * 60
+LOGIN_MAX_FAILURES = 5
+LOGIN_FAILURES: dict[str, list[float]] = {}
+LOGIN_FAILURES_LOCK = threading.Lock()
+
+def login_key(request: Request, username: str) -> str:
+    ip = request.client.host if request.client else "unknown"
+    return f"{username}|{ip}"
+
+def login_failures(key: str) -> int:
+    now = time.time()
+    with LOGIN_FAILURES_LOCK:
+        hits = [t for t in LOGIN_FAILURES.get(key, ()) if now - t < LOGIN_WINDOW_SECONDS]
+        if hits: LOGIN_FAILURES[key] = hits
+        else: LOGIN_FAILURES.pop(key, None)
+        return len(hits)
+
+def register_login_failure(key: str) -> int:
+    now = time.time()
+    with LOGIN_FAILURES_LOCK:
+        hits = [t for t in LOGIN_FAILURES.get(key, ()) if now - t < LOGIN_WINDOW_SECONDS]
+        hits.append(now)
+        LOGIN_FAILURES[key] = hits
+        return len(hits)
+
+def clear_login_failures(key: str) -> None:
+    with LOGIN_FAILURES_LOCK: LOGIN_FAILURES.pop(key, None)
+
+def prune_jobs_locked() -> None:
+    """Drop finished jobs past the retention window; cap registry size. Caller holds JOBS_LOCK."""
+    now = time.time()
+    stale = [jid for jid, j in JOBS.items()
+             if j.get("status") in ("completed", "failed")
+             and now - float(j.get("finished_at") or j.get("created_ts") or now) > JOB_TTL_SECONDS]
+    for jid in stale: JOBS.pop(jid, None)
+    if len(JOBS) > JOB_MAX_COUNT:
+        for jid in sorted(JOBS, key=lambda k: JOBS[k].get("created_ts") or 0)[:len(JOBS) - JOB_MAX_COUNT]:
+            JOBS.pop(jid, None)
 
 def db():
     c=sqlite3.connect(AUTH_DB, timeout=20); c.row_factory=sqlite3.Row; return c
@@ -43,6 +85,7 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,username TEXT,expires_at TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY,project_id TEXT,username TEXT,body TEXT,created_at TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS reviews(project_id TEXT PRIMARY KEY,status TEXT,updated_by TEXT,updated_at TEXT)")
+        c.execute("DELETE FROM sessions WHERE expires_at<=?",(datetime.now().isoformat(timespec="seconds"),))
         c.commit()
 init_db()
 
@@ -67,8 +110,9 @@ def user_for_token(token):
 
 def issue_session(resp, username, request):
     token=secrets.token_urlsafe(36); th=hashlib.sha256(token.encode()).hexdigest()
-    expiry=(datetime.now()+timedelta(days=7)).isoformat(timespec="seconds")
+    now=datetime.now(); expiry=(now+timedelta(days=7)).isoformat(timespec="seconds")
     with db() as c:
+        c.execute("DELETE FROM sessions WHERE expires_at<=?",(now.isoformat(timespec="seconds"),))
         c.execute("INSERT OR REPLACE INTO sessions VALUES(?,?,?)",(th,username,expiry)); c.commit()
     resp.set_cookie(COOKIE,token,max_age=604800,httponly=True,samesite="strict",secure=request.url.scheme=="https",path="/")
 
@@ -76,16 +120,21 @@ OPEN_PATHS={"/","/api/health","/api/auth/status","/api/auth/setup","/api/auth/lo
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
     path=request.url.path
-    if path in OPEN_PATHS or path.startswith("/static/") or path=="/favicon.ico":
-        return await call_next(request)
-    if request.method in ("POST","PUT","PATCH","DELETE"):
-        origin=request.headers.get("origin"); host=request.headers.get("host","")
-        if origin and urlparse(origin).netloc and urlparse(origin).netloc!=host:
-            return JSONResponse({"detail":"درخواست بین‌دامنه‌ای مجاز نیست"},status_code=403)
-    user=user_for_token(request.cookies.get(COOKIE))
-    if not user: return JSONResponse({"detail":"ابتدا وارد حساب کاربری شوید"},status_code=401)
-    request.state.user=user
-    return await call_next(request)
+    response=None
+    if path not in OPEN_PATHS and not path.startswith("/static/") and path!="/favicon.ico":
+        if request.method in ("POST","PUT","PATCH","DELETE"):
+            origin=request.headers.get("origin"); host=request.headers.get("host","")
+            if origin and urlparse(origin).netloc and urlparse(origin).netloc!=host:
+                response=JSONResponse({"detail":"درخواست بین‌دامنه‌ای مجاز نیست"},status_code=403)
+        if response is None:
+            user=user_for_token(request.cookies.get(COOKIE))
+            if not user: response=JSONResponse({"detail":"ابتدا وارد حساب کاربری شوید"},status_code=401)
+            else: request.state.user=user
+    if response is None: response=await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options","nosniff")
+    response.headers.setdefault("X-Frame-Options","DENY")
+    response.headers.setdefault("Referrer-Policy","no-referrer")
+    return response
 
 def role(request, allowed):
     u=getattr(request.state,"user",None)
@@ -179,7 +228,7 @@ def health():
     except Exception: whisper=False
     try: import PIL; pillow=True
     except Exception: pillow=False
-    return {"ok":True,"ffmpeg":bool(ffmpeg()),"ffprobe":bool(ffprobe()),"whisper":whisper,"pillow":pillow,"hardware":recommended_profile(),"version":"0.3.1"}
+    return {"ok":True,"ffmpeg":bool(ffmpeg()),"ffprobe":bool(ffprobe()),"whisper":whisper,"pillow":pillow,"hardware":recommended_profile(),"version":"0.3.2"}
 
 @app.get("/api/animation-ai/status")
 def animation_ai_status():
@@ -209,9 +258,14 @@ def auth_setup(data:Credentials,request:Request):
 
 @app.post("/api/auth/login")
 def auth_login(data:Credentials,request:Request):
-    username=data.username.strip().lower()
+    username=data.username.strip().lower(); key=login_key(request,username)
+    if login_failures(key)>=LOGIN_MAX_FAILURES:
+        raise HTTPException(429,"تلاش‌های ناموفق بیش از حد مجاز بوده است؛ چند دقیقه بعد دوباره امتحان کنید")
     with db() as c: row=c.execute("SELECT * FROM users WHERE username=?",(username,)).fetchone()
-    if not row or not verify_password(data.password,row["salt"],row["password_hash"]): raise HTTPException(401,"نام کاربری یا رمز عبور نادرست است")
+    if not row or not verify_password(data.password,row["salt"],row["password_hash"]):
+        register_login_failure(key)
+        raise HTTPException(401,"نام کاربری یا رمز عبور نادرست است")
+    clear_login_failures(key)
     resp=JSONResponse({"ok":True,"user":{"username":username,"role":row["role"]}}); issue_session(resp,username,request); return resp
 
 @app.post("/api/auth/logout")
@@ -291,7 +345,11 @@ def update_project(pid:str,data:ProjectUpdate,request:Request):
             g=d["graphics"]
             allowed={"mode","template","brand_name","headline","lower_name","lower_role","ticker","breaking","show_logo","primary","accent"}
             for a,b in v.items():
-                if a in allowed: g[a]=bool(b) if a in ("breaking","show_logo") else str(b)[:500]
+                if a not in allowed: continue
+                if a in ("breaking","show_logo"): g[a]=bool(b)
+                elif a in ("primary","accent"):
+                    if re.fullmatch(r"#[0-9A-Fa-f]{6}",str(b)): g[a]=str(b).upper()
+                else: g[a]=str(b)[:500]
         elif k=="audio_settings" and isinstance(v,dict):
             a=d["audio_settings"]; a["denoise"]=bool(v.get("denoise",a["denoise"])); a["music_duck"]=bool(v.get("music_duck",a["music_duck"]))
             try: a["music_volume"]=min(1,max(0,float(v.get("music_volume",a["music_volume"]))))
@@ -316,7 +374,11 @@ async def upload_video(pid:str,request:Request,file:UploadFile=File(...)):
     role(request,("admin","editor"))
     if Path(file.filename or "").suffix.lower() not in (".mp4",".mov",".m4v",".mkv",".webm",".avi"): raise HTTPException(400,"فرمت ویدئو پشتیبانی نمی‌شود")
     folder=pdir(pid)/"originals"; name=uuid.uuid4().hex[:8]+"_"+safe_name(file.filename); dest=folder/name
-    size=await save_upload(file,dest); info=probe(dest); d=load_project(pid)
+    size=await save_upload(file,dest); info=probe(dest)
+    if ffprobe() and info["width"] is None:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(400,"فایل ویدئوی ارسالی قابل خواندن نیست؛ فایل معتبر بارگذاری کنید")
+    d=load_project(pid)
     d["source"]={"filename":name,"original_name":safe_name(file.filename),"size":size,**info}
     if info["duration"]>0: d["clips"]=[{"id":uuid.uuid4().hex[:8],"start":0.0,"end":round(info["duration"],3)}]
     d["subtitles"]=[]; d["updated_at"]=datetime.now().isoformat(timespec="seconds"); save_project(d); return d
@@ -326,8 +388,15 @@ async def upload_music(pid:str,request:Request,file:UploadFile=File(...)):
     role(request,("admin","editor"))
     if Path(file.filename or "").suffix.lower() not in (".mp3",".wav",".m4a",".aac",".flac",".ogg"): raise HTTPException(400,"فرمت صدا پشتیبانی نمی‌شود")
     folder=pdir(pid)/"assets"; name="music_"+uuid.uuid4().hex[:8]+"_"+safe_name(file.filename)
-    size=await save_upload(file,folder/name,1024*1024*1024); d=load_project(pid)
-    d["music"]={"filename":name,"original_name":safe_name(file.filename),"size":size}; save_project(d); return d
+    dest=folder/name
+    await save_upload(file,dest,1024*1024*1024)
+    if ffprobe():
+        check=subprocess.run([ffprobe(),"-v","error","-select_streams","a","-show_entries","stream=codec_type","-of","csv=p=0",str(dest)],capture_output=True,text=True,timeout=30)
+        if check.returncode or "audio" not in (check.stdout or "").lower():
+            dest.unlink(missing_ok=True)
+            raise HTTPException(400,"فایل صوتی ارسالی معتبر نیست")
+    d=load_project(pid)
+    d["music"]={"filename":name,"original_name":safe_name(file.filename),"size":dest.stat().st_size}; save_project(d); return d
 
 @app.post("/api/projects/{pid}/logo")
 async def upload_logo(pid:str,request:Request,file:UploadFile=File(...)):
@@ -347,14 +416,19 @@ def media(pid:str,filename:str): return FileResponse(media_file(pid,filename))
 def asset(pid:str,filename:str): return FileResponse(child_file(pdir(pid)/"assets",filename))
 
 def set_job(jid,**kwargs):
-    with JOBS_LOCK: JOBS.setdefault(jid,{}).update(kwargs)
+    with JOBS_LOCK:
+        if "status" in kwargs and kwargs["status"] in ("completed","failed"):
+            kwargs.setdefault("finished_at",time.time())
+        JOBS.setdefault(jid,{}).update(kwargs)
 def get_job(jid):
     with JOBS_LOCK:
         if jid not in JOBS: raise HTTPException(404,"کار پیدا نشد")
         return dict(JOBS[jid])
 def new_job(kind,pid):
     jid=uuid.uuid4().hex[:12]
-    with JOBS_LOCK: JOBS[jid]={"id":jid,"kind":kind,"project_id":pid,"status":"queued","progress":0,"message":"در صف پردازش"}
+    with JOBS_LOCK:
+        JOBS[jid]={"id":jid,"kind":kind,"project_id":pid,"status":"queued","progress":0,"message":"در صف پردازش","created_ts":time.time()}
+        prune_jobs_locked()
     return jid
 
 def clips_for(d):
@@ -400,7 +474,10 @@ def transcribe(pid:str,request:Request,background:BackgroundTasks,model:str|None
 
 @app.post("/api/projects/{pid}/detect-silence")
 def detect_silence(pid:str,request:Request,background:BackgroundTasks,noise_db:int=-32,min_duration:float=0.6):
-    role(request,("admin","editor")); d=load_project(pid)
+    role(request,("admin","editor"))
+    if not -90<=int(noise_db)<=-5: raise HTTPException(400,"آستانه سکوت باید بین ‎-۹۰ تا ‎-۵ دسی‌بل باشد")
+    if not 0.1<=float(min_duration)<=60: raise HTTPException(400,"حداقل طول سکوت باید بین ۰٫۱ تا ۶۰ ثانیه باشد")
+    d=load_project(pid)
     if not d.get("source") or not d["source"].get("has_audio"): raise HTTPException(400,"ویدئو باید صدای اصلی داشته باشد")
     jid=new_job("silence",pid); background.add_task(silence_worker,jid,pid,noise_db,min_duration); return {"job_id":jid}
 
