@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -163,3 +164,46 @@ def test_invalid_inputs_are_rejected(client: TestClient):
     assert client.post(
         "/api/projects/invalid-id/apply-silence-cuts"
     ).status_code == 404
+
+
+def test_upload_rejects_non_media_content(client: TestClient, tmp_path: Path):
+    create_admin(client)
+    created = client.post("/api/projects", json={"title": "آزمون محتوای نامعتبر"})
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    fake = tmp_path / "fake.mp4"
+    fake.write_bytes(b"this is not a video file" * 100)
+    with fake.open("rb") as fh:
+        response = client.post(
+            f"/api/projects/{project_id}/upload",
+            files={"file": ("fake.mp4", fh, "video/mp4")},
+        )
+    assert response.status_code == 400, response.text
+
+
+def test_job_registry_stays_bounded(client: TestClient):
+    create_admin(client)
+    for _ in range(news_app.MAX_JOBS + 25):
+        news_app.new_job("test", "00000000")
+    assert len(news_app.JOBS) <= news_app.MAX_JOBS
+
+
+def test_expired_sessions_are_purged_on_new_login(client: TestClient):
+    create_admin(client)
+    expired_at = (datetime.now() - timedelta(days=1)).isoformat(timespec="seconds")
+    with news_app.db() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO sessions VALUES(?,?,?)",
+            ("expired-token-hash", "adminuser", expired_at),
+        )
+        c.commit()
+    login = client.post(
+        "/api/auth/login",
+        json={"username": "adminuser", "password": "Strong-test-password-123"},
+    )
+    assert login.status_code == 200, login.text
+    with news_app.db() as c:
+        remaining = c.execute(
+            "SELECT COUNT(*) FROM sessions WHERE token_hash=?", ("expired-token-hash",)
+        ).fetchone()[0]
+    assert remaining == 0
