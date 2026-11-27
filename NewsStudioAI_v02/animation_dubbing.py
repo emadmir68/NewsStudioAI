@@ -15,6 +15,7 @@ import mimetypes
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -26,17 +27,37 @@ from hardware_profile import recommended_profile
 OLLAMA_URL = "http://127.0.0.1:11434"
 VISION_MODEL = "qwen3-vl:2b"
 MOSS_TTS_URL = "http://127.0.0.1:18083"
+_TTS_START_LOCK = threading.Lock()
 
 
-def _json_request(url: str, method: str = "GET", payload: dict | None = None, timeout: int = 20) -> dict:
+def _creation_flags() -> int:
+    """Hide console windows for child processes in GUI/frozen builds (Windows only)."""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def _json_request(url: str, method: str = "GET", payload: dict | None = None, timeout: int = 20,
+                  retries: int = 2) -> dict:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     headers = {"Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/json"
-    req = Request(url, data=data, headers=headers, method=method)
-    with urlopen(req, timeout=timeout) as response:
-        raw = response.read()
-    return json.loads(raw.decode("utf-8")) if raw else {}
+    last_error: Exception | None = None
+    for attempt in range(retries + 1):
+        req = Request(url, data=data, headers=headers, method=method)
+        try:
+            with urlopen(req, timeout=timeout) as response:
+                raw = response.read()
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except HTTPError as exc:
+            if exc.code < 500 or attempt >= retries:
+                raise
+            last_error = exc
+        except (URLError, TimeoutError, OSError) as exc:
+            if attempt >= retries:
+                raise
+            last_error = exc
+        time.sleep(2 * (attempt + 1))
+    raise last_error if last_error else RuntimeError("request failed")
 
 
 def ollama_status() -> dict:
@@ -81,6 +102,12 @@ def moss_tts_status() -> dict:
 
 
 def ensure_moss_tts_service(progress: Callable[[int, str], None] | None = None, timeout: int = 1800) -> None:
+    """Serialize engine startup so concurrent jobs cannot spawn duplicate TTS services."""
+    with _TTS_START_LOCK:
+        return _ensure_moss_tts_service_locked(progress, timeout)
+
+
+def _ensure_moss_tts_service_locked(progress: Callable[[int, str], None] | None = None, timeout: int = 1800) -> None:
     status = moss_tts_status()
     if status.get("ready"):
         return
@@ -108,7 +135,7 @@ def ensure_moss_tts_service(progress: Callable[[int, str], None] | None = None, 
         if status.get("failed"):
             raise RuntimeError(status.get("message") or "موتور صدای فارسی هنگام آماده‌سازی خطا داد.")
         if process is not None and process.poll() is not None:
-            raise RuntimeError("موتور صدای فارسی متوقف شد. گزارش خطا در پوشه LocalAppData\\\\NewsStudioAI\\\\animation-ai\\\\logs قرار دارد.")
+            raise RuntimeError("موتور صدای فارسی متوقف شد. گزارش خطا در پوشه LocalAppData\\NewsStudioAI\\animation-ai\\logs قرار دارد.")
         elapsed = int(time.time() - started)
         if progress:
             progress(min(28, 4 + int(24 * elapsed / max(1, timeout))), status.get("message") or "در حال بارگذاری مدل صدای فارسی")
@@ -140,9 +167,12 @@ def _extract_json(text: str) -> dict:
         pass
     start, end = raw.find("{"), raw.rfind("}")
     if start >= 0 and end > start:
-        value = json.loads(raw[start:end + 1])
-        if isinstance(value, dict):
-            return value
+        try:
+            value = json.loads(raw[start:end + 1])
+            if isinstance(value, dict):
+                return value
+        except Exception:
+            pass
     raise ValueError("مدل پاسخ ساختاریافته و قابل‌خواندن تولید نکرد؛ دوباره تحلیل را اجرا کنید.")
 
 
@@ -162,7 +192,10 @@ def extract_animation_frames(video: Path, frame_dir: Path, duration: float, ffmp
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
         "-vf", vf, "-frames:v", str(max_frames), "-q:v", "4", str(output_pattern),
     ]
-    run = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    try:
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=900, creationflags=_creation_flags())
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("استخراج فریم‌های انیمیشن بیش از حد طول کشید.")
     if run.returncode:
         raise RuntimeError("استخراج فریم‌های انیمیشن ناموفق بود: " + (run.stderr or "")[-1200:])
     files = sorted(frame_dir.glob("frame_*.jpg"))
@@ -235,16 +268,23 @@ def _frame_observations(frames: list[dict], progress: Callable[[int, str], None]
             '{"observations":[{"time":0,"setting":"","characters":[{"visual_id":"A","appearance":"","expression":"","action":""}],"event":"","mood":""}]} '
             "زمان تصاویر به ترتیب: " + "، ".join(labels)
         )
-        content = _ollama_chat(
-            [{"role": "user", "content": prompt, "images": image_data}],
-            json_mode=True,
-            timeout=600,
-        )
+        try:
+            content = _ollama_chat(
+                [{"role": "user", "content": prompt, "images": image_data}],
+                json_mode=True,
+                timeout=600,
+            )
+        except Exception:
+            # A transient vision-model failure must not destroy the whole long analysis.
+            observations.append('{"observation_failed":true}')
+            if progress:
+                progress(12 + int(48 * (batch_index + 1) / max(1, len(batches))), f"تحلیل تصویری بخش {batch_index + 1} از {len(batches)}")
+            continue
         try:
             parsed = _extract_json(content)
             observations.append(json.dumps(parsed, ensure_ascii=False))
         except Exception:
-            observations.append(content[:5000])
+            observations.append(content[:5000] or '{"observation_failed":true}')
         if progress:
             progress(12 + int(48 * (batch_index + 1) / max(1, len(batches))), f"تحلیل تصویری بخش {batch_index + 1} از {len(batches)}")
     return observations
@@ -383,7 +423,10 @@ def _multipart_request(url: str, fields: dict[str, str], file_field: str, file_p
     req = Request(url, data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Accept": "application/json"}, method="POST")
     with urlopen(req, timeout=timeout) as response:
         raw = response.read()
-    return json.loads(raw.decode("utf-8"))
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise RuntimeError("پاسخ نامعتبر از موتور صدا: " + raw.decode("utf-8", "replace")[:300])
 
 
 def generate_voice_tracks(project_dir: Path, script: dict, progress: Callable[[int, str], None] | None = None) -> dict:
@@ -442,17 +485,18 @@ def generate_voice_tracks(project_dir: Path, script: dict, progress: Callable[[i
     return script
 
 
-def _probe_audio_duration(path: Path, ffprobe: str) -> float:
+def _probe_audio_duration(path: Path, ffprobe: str) -> float | None:
+    """Duration in seconds, or None when the probe itself fails."""
     if not ffprobe:
-        return 0.0
+        return None
     try:
         run = subprocess.run(
             [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=30, creationflags=_creation_flags(),
         )
-        return max(0.0, float((run.stdout or "0").strip())) if run.returncode == 0 else 0.0
+        return max(0.0, float((run.stdout or "0").strip())) if run.returncode == 0 else None
     except Exception:
-        return 0.0
+        return None
 
 
 def render_dubbed_video(project_dir: Path, source: Path, script: dict, output_path: Path,
@@ -479,11 +523,15 @@ def render_dubbed_video(project_dir: Path, source: Path, script: dict, output_pa
         target = max(0.25, end - start)
         actual = _probe_audio_duration(audio_path, ffprobe)
         chain = f"[{input_index}:a]aresample=48000"
-        if actual > target * 1.08 and actual > 0:
+        if actual is not None and actual > target * 1.08 and actual > 0:
             factor = min(1.35, actual / target)
             chain += f",atempo={factor:.4f}"
             if actual / factor > target * 1.12:
                 warnings.append(f"دیالوگ {index + 1} از زمان تعیین‌شده طولانی‌تر است.")
+        elif actual is None:
+            warnings.append(f"طول صدای دیالوگ {index + 1} قابل بررسی نبود.")
+        if len(str(line.get("text") or "")) * 2.2 + 70 > 375:
+            warnings.append(f"متن دیالوگ {index + 1} بلند است و صدای تولیدشده ممکن است زودتر از انتظار تمام شود.")
         delay = int(round(start * 1000))
         chain += f",adelay={delay}|{delay}[v{index}]"
         filters.append(chain)
@@ -492,7 +540,7 @@ def render_dubbed_video(project_dir: Path, source: Path, script: dict, output_pa
     audio_label = "dub"
     source_has_audio = False
     try:
-        probe = subprocess.run([ffprobe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(source)], capture_output=True, text=True, timeout=30)
+        probe = subprocess.run([ffprobe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(source)], capture_output=True, text=True, timeout=30, creationflags=_creation_flags())
         source_has_audio = bool((probe.stdout or "").strip())
     except Exception:
         pass
@@ -509,14 +557,20 @@ def render_dubbed_video(project_dir: Path, source: Path, script: dict, output_pa
         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         "-movflags", "+faststart", str(output_path),
     ]
-    run = subprocess.run(base_cmd, capture_output=True, text=True, timeout=7200)
+    try:
+        run = subprocess.run(base_cmd, capture_output=True, text=True, timeout=7200, creationflags=_creation_flags())
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("رندر دوبله بیش از حد طول کشید.")
     if run.returncode:
         # Fallback for containers/codecs that cannot be muxed directly into MP4.
         retry = base_cmd.copy()
         video_codec = retry.index("-c:v") + 1
         settings = recommended_profile()
         retry[video_codec:video_codec + 1] = ["libx264", "-preset", settings["render_preset"], "-crf", str(settings["render_crf"]), "-threads", str(settings["render_threads"]), "-pix_fmt", "yuv420p"]
-        run = subprocess.run(retry, capture_output=True, text=True, timeout=7200)
+        try:
+            run = subprocess.run(retry, capture_output=True, text=True, timeout=7200, creationflags=_creation_flags())
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("رندر دوبله (بازکدگذاری) بیش از حد طول کشید.")
     if run.returncode:
         raise RuntimeError("رندر دوبله ناموفق بود: " + (run.stderr or "")[-1800:])
     return {"filename": output_path.name, "warnings": warnings}
