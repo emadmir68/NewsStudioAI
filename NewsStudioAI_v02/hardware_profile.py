@@ -74,6 +74,11 @@ def profile_for(ram_gb: float, logical_cpus: int) -> dict:
 
 
 @lru_cache(maxsize=1)
+def _recommended_profile_cached() -> dict:
+    """Cached system probe; callers always receive a defensive copy below."""
+    return profile_for(installed_ram_gb(), os.cpu_count() or 2)
+
+
 def recommended_profile() -> dict:
     """A stable profile for the running session (can be audited via /api/health)."""
-    return profile_for(installed_ram_gb(), os.cpu_count() or 2)
+    return dict(_recommended_profile_cached())
